@@ -59,6 +59,7 @@ button.flash{animation:flash .6s ease-out}
   <textarea id="passage" rows="6" style="width:100%" placeholder="예: AI agent 관련 글을 붙여넣으세요. 공개/합성 글만 권장. AI가 이 지문으로 첫 질문을 말로 합니다."></textarea>
   <div id="pcount" class="mut" style="text-align:right">0자 (공백 제외 0자) · 문장 약 0개</div>
   <div class="row" style="align-items:center"><button class="p" id="setpassage">📥 지문 넣기</button><button id="clearpassage">지우기</button><span id="passagestat" class="mut">붙여넣은 뒤 [지문 넣기]를 누르면 적용 여부가 여기에 표시돼요.</span></div>
+  <div id="liveview"></div>
   <div class="mut">지문은 내 컴퓨터의 서버에만 저장되고(Case B), 로컬 LLM이 질문을 만듭니다. 외장·클라우드 모델을 고르면 지문 텍스트가 해당 모델로 갑니다.</div></details>
  <div class="sec"><span class="stepno">2</span>진행 <span class="mut" id="paircount" style="font-weight:400"></span></div>
  <div class="prog" id="prog"></div>
@@ -94,7 +95,7 @@ button.flash{animation:flash .6s ease-out}
 <div id="toast"></div></main>
 <script>
 const $=s=>document.querySelector(s);let cases=[],sel=null,opts={};
-const KEYS=[["llm","LLM"],["stt","STT"],["tts","목소리 (TTS)"],["vad","Turn detection / VAD"],["strategy","Question strategy"],["interjection","Interjection policy"]];
+const KEYS=[["llm","LLM"],["helper","보조·검수 모델 (same = 위 LLM과 같게)"],["stt","STT"],["tts","목소리 (TTS)"],["vad","Turn detection / VAD"],["strategy","Question strategy"],["interjection","Interjection policy"]];
 async function init(){cases=await (await fetch('/api/cases')).json();
  $('#cases').innerHTML=cases.map(c=>{const off=['BLOCKED','NOT_IMPLEMENTED'].includes(c.status);return `<div class="card case ${off?'off':''}" data-id="${c.id}"><h2>Case ${c.id}: ${c.name}</h2><span class="b ${c.status}">${c.status}</span><p class="mut">${c.reason}</p><div class="mut">전송: ${c.transport}<br>로컬 전용: ${c.local_only?'예':'아니오 (외부 전송 가능)'}</div></div>`}).join('');
  document.querySelectorAll('.case').forEach(e=>e.onclick=()=>{const c=cases.find(x=>x.id==e.dataset.id);if(['BLOCKED','NOT_IMPLEMENTED'].includes(c.status)){$('#whyc').textContent=`Case ${c.id} 선택 불가: ${c.status} — ${c.reason}`;return}pick(c.id)});
@@ -103,7 +104,7 @@ function pick(id){$('#cwarn').hidden=id!='C';if(!id)return;sel=cases.find(c=>c.i
  opts={};$('#opts').innerHTML=KEYS.map(([k,l])=>{const v=sel.options[k]||[];return `<div><label>${l}</label><select data-k="${k}">${v.map(x=>`<option ${x.startsWith('BLOCKED')?'disabled':''}>${x}</option>`).join('')||'<option>—</option>'}</select></div>`}).join('');
  document.querySelectorAll('#opts select').forEach(s=>s.onchange=()=>{if(s.dataset.k=='tts'){try{localStorage.setItem('qa_tts',s.value)}catch(e){}}validate()});
  // sensible defaults
- const d={strategy:'two_track',llm:'ollama:phi4-mini:3.8b',interjection:'rule',stt:'faster-whisper:small@mps',tts:'supertonic:F1'};try{const sv=localStorage.getItem('qa_tts');if(sv)d.tts=sv}catch(e){}document.querySelectorAll('#opts select').forEach(s=>{if(d[s.dataset.k]&&[...s.options].some(o=>o.value==d[s.dataset.k]))s.value=d[s.dataset.k]});validate()}
+ const d={helper:'same',strategy:'two_track',llm:'ollama:phi4-mini:3.8b',interjection:'rule',stt:'faster-whisper:small@mps',tts:'supertonic:F1'};try{const sv=localStorage.getItem('qa_tts');if(sv)d.tts=sv}catch(e){}document.querySelectorAll('#opts select').forEach(s=>{if(d[s.dataset.k]&&[...s.options].some(o=>o.value==d[s.dataset.k]))s.value=d[s.dataset.k]});validate()}
 function cur(){const o={case:sel.id};document.querySelectorAll('#opts select').forEach(s=>{if(s.value&&s.value!='—')o[s.dataset.k]=s.value.replace(/@.*/,'').replace('silero(600ms)','').replace('macos-avspeech:Yuna','av').replace('macos-say:Yuna','say').replace('faster-whisper:','')});
  if(o.tts=='' )delete o.tts;delete o.vad;return o}
 let _pw='';async function prewarm(){if(!sel||sel.id=='C')return;const o=cur();delete o.case;const q=new URLSearchParams({case:sel.id,...o,turn:$('#turn')?$('#turn').value:'manual'}).toString();if(q===_pw)return;_pw=q;try{await fetch('/api/prewarm?'+q)}catch(e){_pw=''}}
@@ -278,7 +279,7 @@ let _meterRaf=0;function startMeter(an){cancelAnimationFrame(_meterRaf);const bu
   if(r>0.015||!micOn)quiet=performance.now();$('#liveno').textContent=(performance.now()-quiet>6000)?'⚠ 6초 넘게 소리가 안 들어와요. 마이크 선택/음량을 확인하세요.':'';_meterRaf=requestAnimationFrame(tick)};tick()}
 $('#start').onclick=async()=>{if(await micCheck2()){$('#livecap').textContent='';$('#livefinal').textContent='';$('#guide').textContent='첫 질문 생성 중입니다… (지문을 읽는 중이라 길면 10초쯤 걸려요)';$('#guide').classList.add('busy');clockStart('첫 질문 준비 중');_startOrig()}};
 $('#setpassage').onclick=async()=>{const t=$('#passage').value.trim();if(!t){$('#passagestat').textContent='⚠ 지문이 비어 있어요. 글을 붙여넣어 주세요.';return}
- const r=await (await fetch('/api/passage',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:t,llm:cur().llm})})).json();window.__pkey=r.key;pollBank();
+ const r=await (await fetch('/api/passage',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:t,llm:cur().llm,helper:cur().helper||'same'})})).json();window.__pkey=r.key;pollBank();window.showLive&&window.showLive(r.live);
  const nt=t.replace(/\r/g,'').replace(/\n{2,}/g,'\u0001').replace(/\s*\n\s*/g,' ').replace(/\u0001/g,'\n');const n=nt.split(/(?<=[.!?。])\s+|\n+/).filter(x=>x.trim().length>=10).length;
  $('#passagestat').innerHTML=`✅ 지문 적용됨 — ${r.chars.toLocaleString()}자, 문장 약 ${n}개. 긴 글은 처음·중간·끝에서 골고루 뽑아 질문을 만들어요. 이제 아래 <b>[🎙 시작]</b>을 누르세요.`+(r.chars>=150000?' <span class="err">(150,000자까지만 사용돼요)</span>':'')};
 const pCount=()=>{const t=$('#passage').value;const nt=t.replace(/\r/g,'').replace(/\n{2,}/g,'\u0001').replace(/\s*\n\s*/g,' ').replace(/\u0001/g,'\n');const n=nt.split(/(?<=[.!?。])\s+|\n+/).filter(x=>x.trim().length>=10).length;const c=t.length;
@@ -403,3 +404,14 @@ ${x.human_followup?`<div style="margin-top:6px"><b>실제 사람의 꼬리질문
 init();
 setTimeout(()=>{const b=document.querySelector('[data-t="res"]');if(b&&location.hash.includes('res'))b.click()},300);   // opens on the experiment (mic) tab; use #res for the results tab
 </script></body></html>
+
+<script>/* ranked questions made from RFP, proposal and talk: status and list */
+(()=>{let timer=null;const E=t=>String(t??'').replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));const R={1:'① 틀린 점',2:'② 심사 중요',3:'③ 수치 근거',4:'④ 남은 영역'};
+window.showLive=first=>{const el=document.getElementById('liveview');if(!el)return;clearTimeout(timer);if(!first){el.innerHTML='';return}
+ if(!first.on){el.innerHTML=`<div class="mut" style="margin:6px 0">ℹ ${E(first.why)}</div>`;return}
+ const tick=async()=>{let s;try{s=await (await fetch('/api/live_questions',{cache:'no-store'})).json()}catch(e){timer=setTimeout(tick,3000);return}
+  if(!s.on){el.innerHTML='';return}const open=el.querySelector('details')?.open;
+  const rows=(s.questions||[]).map((q,i)=>`<tr><td>${i+1}</td><td>${R[q.rank]||q.rank}<div class="mut">${E(q.kind)}</div></td><td>${E(q.question)}<div class="mut">근거: ${E(q.proposal_quote||q.talk_quote)}${q.material_id?' · '+E(q.material_id):''}</div></td><td>${E(q.criterion)}${q.points?' ('+q.points+'점)':''}</td></tr>`).join('');
+  el.innerHTML=`<details class="card" style="margin:8px 0"${open?' open':''}><summary><b>🧭 순위 질문 ${s.questions.length}개</b> <span class="mut">${E(s.stage)}${s.done?' ✅':' …'}</span>${s.errors?.length?' <span class="err">일부 단계 실패: '+E(s.errors[s.errors.length-1])+'</span>':''}</summary><table><tr><th>#</th><th>순위</th><th>질문</th><th>RFP 평가 항목</th></tr>${rows}</table></details>`;
+  timer=setTimeout(tick,s.done?15000:3000)};tick()};})();
+</script>

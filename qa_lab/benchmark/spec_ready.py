@@ -11,7 +11,7 @@ async def run(name, clip, np_, n):
     from ..cases import case_b
     from ..core.passage import apply_passage
     from ..providers.tts import AUDIO_CACHE, cached_audio, speak_chunks, prewarm_audio
-    from ..core.engine import FU_LEAD, FU_LEAD_CANNED, FU_LEAD_CHAIN
+    from ..core.bridges import POOLS
     from ..contracts import Question, Action
     mk, mr, _ = await asyncio.to_thread(case_b.build, {**BASE_OPTS, "tts": "supertonic:F1"})
     eng = mk(); eng.keep_going = True; await apply_passage(eng, PASSAGE); eng.first_question()
@@ -23,7 +23,7 @@ async def run(name, clip, np_, n):
     rt.stt.transcribe = counted
     res = []
     for i in range(n):
-        AUDIO_CACHE.clear(); await prewarm_audio(rt.tts, [*FU_LEAD.values(), FU_LEAD_CANNED, FU_LEAD_CHAIN])       # the bridges are voiced at session start in real use: not part of the timing
+        AUDIO_CACHE.clear(); await prewarm_audio(rt.tts, [*POOLS["followup"], *POOLS["chain"]])       # the bridges are voiced at session start in real use: not part of the timing
         eng.cur = Question(QUESTION, Action.DEEPEN, None, 1.0, "x", ""); eng.asked_texts = [QUESTION]; eng.used_sents = set(); eng.last_fu_type = None; eng.spec_fu = None; eng.spec_why = ""; eng.followups = 0
         rt.in_speech = False; rt.buf = []; rt.pending.clear(); rt.last_partial_n = 0; rt.partial_task = None; rt.interjected = False; rt.ij_cut = 0; rt.vad.reset() if hasattr(rt.vad, "reset") else None
         await rt.feed(np_.zeros(int(1.4 * 16000), np_.float32))                       # silence first: VAD starts clean

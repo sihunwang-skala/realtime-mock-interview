@@ -5,7 +5,7 @@ import difflib, json, pathlib, re, time
 import soundfile as sf
 from .replay import cer, stats
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]; D = ROOT / "data/real_qa"; SRC = pathlib.Path("/Users/gplace/Documents/Sysaud")
+ROOT = pathlib.Path(__file__).resolve().parents[2]; D = ROOT / "data/real_qa"; SRC = pathlib.Path.home() / "Documents/Sysaud"
 N = lambda s: re.sub(r"[^0-9a-z가-힣]", "", s.lower())
 
 def find(txt_n: str, probe: str, lo=0, hi=None):

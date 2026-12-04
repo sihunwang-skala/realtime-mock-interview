@@ -44,6 +44,8 @@ class Question:
     priority: float = 0.5
     source: str = "presentation"   # presentation | answer | seed
     evidence: str = ""             # RFP clause / quote that grounds it
+    gap: str = ""                  # follow-ups: what the answer left out or left unclear ("" = prepared in advance, no gap identified)
+    gap_quote: str = ""            # the words of the answer that gap refers to
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     status: str = "pending"        # pending | asked | resolved | discarded
 

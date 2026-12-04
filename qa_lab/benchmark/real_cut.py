@@ -2,7 +2,7 @@
 Output (local only, git-ignored): data/real_qa/<id>.wav + <id>.json. Roles: Q = mentee question, A = mentor answer."""
 from __future__ import annotations
 import difflib, json, pathlib, subprocess, re, sys
-ROOT = pathlib.Path(__file__).resolve().parents[2]; SRC = pathlib.Path("/Users/gplace/Documents/Sysaud")
+ROOT = pathlib.Path(__file__).resolve().parents[2]; SRC = pathlib.Path.home() / "Documents/Sysaud"
 N = lambda s: re.sub(r"[^0-9a-z가-힣]", "", s.lower())
 
 # (id, role, start_s) — start times verified against the timestamped transcript (anchors above located the first set; the rest were set from keyword hits)

@@ -1,0 +1,31 @@
+# DRAFT for whoever applies it. Not applied or tested on a cluster. Fill in the image; the namespace is the backend's.
+# The secret is made by hand and never committed:
+#   kubectl create secret generic qa-service-secret --from-literal=QA_TOKEN=... --from-literal=OPENAI_API_KEY=...
+# The backend gets QA_BASE_URL=http://qa-service:8080 and the SAME QA_TOKEN.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: qa-service, labels: {app: qa-service}}
+spec:
+  replicas: 1                      # talks are kept in memory: more than one replica would split them
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: qa-service}}
+  template:
+    metadata: {labels: {app: qa-service}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      containers:
+        - name: qa-service
+          image: REPLACE_WITH_REGISTRY/qa-service:TAG
+          ports: [{containerPort: 8080}]
+          envFrom: [{secretRef: {name: qa-service-secret}}]
+          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 30}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 768Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: qa-service}
+spec:
+  type: ClusterIP                  # inside the cluster only: the backend is the one caller
+  selector: {app: qa-service}
+  ports: [{port: 8080, targetPort: 8080}]

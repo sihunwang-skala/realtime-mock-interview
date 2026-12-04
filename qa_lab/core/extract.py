@@ -44,19 +44,43 @@ def _sniff(name: str, raw: bytes) -> str:
         except Exception: pass
     return "text"
 
+def _reflow(text: str) -> str:
+    """"pdftotext -layout" keeps columns but breaks sentences at the page width: join a wrapped prose line with the next one.
+    Table rows (wide gaps), bullets and headings are left as they are."""
+    out: list[str] = []
+    lines = [l.rstrip() for l in text.replace("\f", "\n").split("\n")]
+    width = max((len(l) for l in lines), default=0)
+    prose = lambda l: bool(l.strip()) and not re.search(r"\S\s{3,}\S", l.strip())
+    for l in lines:
+        prev = out[-1] if out else ""
+        if (prev and prose(prev) and prose(l) and len(prev) >= max(40, int(width * 0.55)) and not re.search(r"[.?!:)]$", prev)
+                and not re.match(r"\s*([·•\-*○●□■▶※✓‣]|\d+\.\s|[①-⑳❶-❿]|\[)", l)):
+            out[-1] = prev + " " + l.strip()
+        else: out.append(l)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip("\n")
+
+def _pdftotext(raw: bytes) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+        f.write(raw); f.flush()
+        res = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", f.name, "-"], capture_output=True, timeout=120)
+    return res.stdout.decode("utf-8", errors="ignore")
+
 def _pdf(raw: bytes, out: Extracted) -> None:
+    """poppler first: it keeps Korean word spacing and table columns (pypdf glued words together in some Korean PDFs); pypdf is the fallback."""
     try:
         from pypdf import PdfReader
         r = PdfReader(io.BytesIO(raw)); out.pages = len(r.pages)
-        parts = [(p.extract_text() or "").strip() for p in r.pages]
-        out.text = "\n\n".join(p for p in parts if p)
     except Exception as ex:
-        out.warnings.append(f"PDF 읽기 오류: {ex!r}"[:200])
-    if len(out.text.strip()) < 20 and shutil.which("pdftotext"):          # fall back to poppler for PDFs that pypdf reads badly
-        with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
-            f.write(raw); f.flush()
-            res = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", f.name, "-"], capture_output=True, timeout=120)
-            out.text = res.stdout.decode("utf-8", errors="ignore")
+        r = None; out.warnings.append(f"PDF 읽기 오류: {ex!r}"[:200])
+    if shutil.which("pdftotext"):
+        try: out.text = _reflow(_pdftotext(raw))
+        except Exception as ex: out.warnings.append(f"PDF 읽기 오류: {ex!r}"[:200])
+    if len(out.text.strip()) < 20 and r is not None:
+        try:
+            parts = [(p.extract_text() or "").strip() for p in r.pages]
+            out.text = "\n\n".join(p for p in parts if p)
+        except Exception as ex: out.warnings.append(f"PDF 읽기 오류: {ex!r}"[:200])
+    out.text = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", out.text)
     if len(out.text.strip()) < 20:
         out.warnings.append("PDF에서 글자를 찾지 못했어요. 스캔한 사진 형태라면 글자 인식(OCR)이 필요합니다.")
 

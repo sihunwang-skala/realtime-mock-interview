@@ -3,7 +3,7 @@ Sentence units (approx. times split by character position inside a segment) -> q
 answer = following units until the next question (cue-ended / capped). Pairs are cut with ffmpeg; local-only data."""
 from __future__ import annotations
 import json, pathlib, re, subprocess, sys
-ROOT = pathlib.Path(__file__).resolve().parents[2]; SRC = pathlib.Path("/Users/gplace/Documents/Sysaud")
+ROOT = pathlib.Path(__file__).resolve().parents[2]; SRC = pathlib.Path.home() / "Documents/Sysaud"
 QEND = re.compile(r"(궁금합니다|궁금해요|궁금한데요|궁금하네요|여쭤봅니다|여쭤보고 싶습니다|여쭤보고 싶은데요|있을까요|될까요|인가요|건가요|할까요|있나요|하나요|되나요|어떤가요|어떻게 하시나요|맞나요)[?.!]?\s*$")
 END = re.compile(r"[.?!]$")
 

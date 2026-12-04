@@ -1,6 +1,6 @@
 """Demo server: Case selection API, browser voice WebSocket (Demo C), text sim (Demo A), voice sim (Demo B)."""
 from __future__ import annotations
-import asyncio, json, time, pathlib, importlib
+import asyncio, json, os, time, pathlib, importlib
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, UploadFile, File
 from fastapi.responses import FileResponse, JSONResponse
@@ -18,7 +18,7 @@ def validate(case: str, opts: dict) -> list[str]:
     if not CASES[case].get("live_demo", True): why.append(f"Case {case}: live browser demo not available (benchmark only)")
     if st["status"] in ("BLOCKED", "NOT_IMPLEMENTED"): why.append(f"Case {case} is {st['status']}: {st['reason']}")
     ALIAS = {"stt": lambda v: v if (":" in v or v.startswith("gpt-")) else f"faster-whisper:{v}", "tts": lambda v: {"av": "macos-avspeech:Yuna", "say": "macos-say:Yuna"}.get(v, v)}
-    for k in ("llm", "stt", "tts", "strategy", "interjection"):
+    for k in ("llm", "helper", "stt", "tts", "strategy", "interjection"):
         v = opts.get(k); allowed = CASES[case]["options"].get(k, [])
         if not v or not allowed: continue
         v = ALIAS.get(k, lambda x: x)(v)
@@ -209,8 +209,119 @@ async def set_passage(body: dict):
         if llm.startswith("ollamax:"): await asyncio.to_thread(ensure_ext_ollama)
         asyncio.create_task(_prepare_materials(ref, STATE["passage"], llm, key))
     mats = split_materials(STATE["passage"])
-    return {"ok": True, "chars": len(STATE["passage"]), "key": key, "materials": [{"type": m.type, "name": m.name, "chars": len(m.text)} for m in mats],
+    live = start_live(STATE["passage"], llm, str(body.get("helper") or "same"), body.get("qa_materials"))
+    return {"live": live, "ok": True, "chars": len(STATE["passage"]), "key": key, "materials": [{"type": m.type, "name": m.name, "chars": len(m.text)} for m in mats],
             "plan": [{"tier": x.tier, "question": x.question, "reason": x.reason} for x in planned(STATE["passage"], PLAN_EXTRA.get(STATE["passage"]))]}
+
+# ---------- ranked questions from the documents and the talk (core/live_questions.py), made beside everything else ----------
+LIVEQ: dict = {"lq": None, "key": None, "tasks": [], "materials": []}
+
+def _cloud_caller(spec: str):
+    from ..core.live_questions import CloudAsk
+    return CloudAsk(spec.split(":", 1)[1])
+
+def stop_live():
+    for t in LIVEQ["tasks"]:
+        if not t.done(): t.cancel()
+    LIVEQ.update(lq=None, key=None, tasks=[])
+
+def _live_task(coro):
+    async def guarded():
+        try: await coro
+        except asyncio.CancelledError: raise
+        except Exception as ex:
+            print("[live questions]", repr(ex)[:300], flush=True)
+            if LIVEQ["lq"] is not None: LIVEQ["lq"].errors.append(repr(ex)[:200])
+    t = asyncio.create_task(guarded()); LIVEQ["tasks"].append(t); return t
+
+def start_live(full: str, llm: str, helper: str = "same", materials=None) -> dict:
+    """Starts (or keeps) question generation for these documents. Only with a cloud model: this is far too heavy for the laptop's local one."""
+    from ..core.live_questions import LiveQuestions, from_materials_text, parse_materials
+    got = from_materials_text(full) if full.strip() else None
+    if got is None:
+        stop_live(); return {"on": False, "why": "제안서(또는 발표자료)가 있어야 순위 질문을 만들어요"}
+    if not llm.startswith("openai:"):
+        stop_live(); return {"on": False, "why": "순위 질문(RFP·제안서·발표 대조)은 OpenAI 모델을 골랐을 때 만들어요. 지금은 규칙으로 만든 우선 질문을 써요"}
+    rfp, proposal, talk, crit = got
+    key = (llm, helper, rfp, proposal, talk)
+    if LIVEQ["key"] is not None and LIVEQ["key"][2:4] != (rfp, proposal): LIVEQ["materials"] = []      # another presentation: its rows do not carry over
+    if materials is not None: LIVEQ["materials"].append(materials)
+    if LIVEQ["key"] == key and LIVEQ["lq"] is not None:
+        if materials is not None: _live_task(LIVEQ["lq"].add_materials(materials))
+        return {"on": True, **LIVEQ["lq"].status()}
+    stop_live()
+    check = helper if helper.startswith("openai:") else llm
+    lq = LiveQuestions(rfp, proposal, _cloud_caller(llm), _cloud_caller(check), crit=crit, log=lambda m: print("[live questions]", m, flush=True))
+    LIVEQ.update(lq=lq, key=key)
+    async def run():
+        first = asyncio.ensure_future(lq.prepare())
+        if talk.strip():                                   # the whole talk was uploaded: it is over, so go straight on
+            await first; await lq.finish(talk)
+        else: await first
+    _live_task(run())
+    for m in LIVEQ["materials"]: _live_task(lq.add_materials(m))
+    return {"on": True, "model": llm, "checker": check, **lq.status()}
+
+from ..service.talks import TalkStore
+from ..service.auth import token_ok
+TALKS = TalkStore()
+
+def _talk_reply(request: Request, op, arg):
+    if not token_ok(request.headers): return JSONResponse({"ok": False, "code": "unauthorized"}, status_code=401)
+    code, body = op(arg); return JSONResponse(body, status_code=code)
+
+@app.post("/api/talk/start")
+async def talk_start(body: dict, request: Request): return _talk_reply(request, TALKS.start, body)
+
+@app.post("/api/talk/chunk")
+async def talk_chunk(body: dict, request: Request):
+    """One 15 to 30 s piece of the talk, as text, while the person is presenting (the team's rehearsal page cuts speech this way)."""
+    if "talk_id" in body: return _talk_reply(request, TALKS.chunk, body)
+    lq = LIVEQ["lq"]; text = str(body.get("text", "")).strip()
+    if lq is None: return JSONResponse({"ok": False, "error": "자료를 먼저 넣어야 해요 (/api/passage)"}, 409)
+    if text: _live_task(lq.feed(text))
+    return {"ok": True, **lq.status()}
+
+@app.post("/api/talk/end")
+async def talk_end(body: dict, request: Request):
+    """The talk is over: check every sentence, what was skipped, and fill up to the Q&A length. Analysis rows may come with it or later."""
+    if "talk_id" in body: return _talk_reply(request, TALKS.end, body)
+    lq = LIVEQ["lq"]
+    if lq is None: return JSONResponse({"ok": False, "error": "자료를 먼저 넣어야 해요 (/api/passage)"}, 409)
+    if body.get("qa_materials") is not None: _live_task(lq.add_materials(body["qa_materials"]))
+    _live_task(lq.finish(str(body.get("text") or "") or None))
+    return {"ok": True, **lq.status()}
+
+@app.post("/api/qa_materials")
+async def qa_materials(body: dict, request: Request):
+    """The analysis engine's rows, whenever they arrive (before, during or after the Q&A). Without them everything works as it is."""
+    if "talk_id" in body: return _talk_reply(request, TALKS.materials, body)
+    from ..core.live_questions import parse_materials
+    rows = parse_materials(body)
+    if not rows: return {"ok": False, "received": 0, "error": "읽을 수 있는 qa_materials 항목이 없어요"}
+    return _take_materials(body, len(rows))
+
+def _take_materials(body, n: int) -> dict:
+    LIVEQ["materials"].append(body)
+    if LIVEQ["lq"] is not None: _live_task(LIVEQ["lq"].add_materials(body))
+    return {"ok": True, "received": n, "applied": LIVEQ["lq"] is not None}
+
+@app.post("/api/qa_materials/fetch")
+async def qa_materials_fetch(body: dict):
+    """Development only: pull the document-only rows from the engine at ENGINE_URL. A failure changes nothing else."""
+    from ..core.engine_client import fetch_document_materials
+    from ..core.live_questions import parse_materials
+    try: d = await fetch_document_materials(str(body.get("project_id", "")))
+    except ValueError as ex: return {"ok": False, "received": 0, "error": str(ex)}
+    rows = parse_materials(d)
+    return _take_materials(d, len(rows)) if rows else {"ok": True, "received": 0, "applied": False}
+
+@app.get("/api/live_questions")
+def live_questions_state(request: Request, talk_id: str = ""):
+    if talk_id: return _talk_reply(request, TALKS.questions, talk_id)
+    lq = LIVEQ["lq"]
+    if lq is None: return {"on": False}
+    return {"on": True, **lq.status(), "materials": lq.material_log, "questions": [{"question": q["question"], **{k: q.get(k) for k in ("rank", "kind", "criterion", "points", "proposal_quote", "talk_quote", "material_id")}} for q in lq.askable()]}
 
 PLAN_EXTRA: dict = {}          # material text -> sentences the model pointed at (differentiators); filled in the background, optional
 async def _prepare_materials(ref: str, full: str, llm: str, key: str):
@@ -395,7 +506,7 @@ def get_build(case, opts):
     return _BUILT[key]
 
 def opts_from_query(q) -> dict:
-    opts = {k: q.get(k) for k in ("llm", "stt", "tts", "strategy", "interjection") if q.get(k)}; opts.setdefault("llm", "ollama:qwen2.5:7b"); opts.setdefault("strategy", "two_track"); opts.setdefault("interjection", "hybrid"); opts.setdefault("tts", "supertonic:F1")
+    opts = {k: q.get(k) for k in ("llm", "helper", "stt", "tts", "strategy", "interjection") if q.get(k)}; opts.setdefault("llm", "ollama:qwen2.5:7b"); opts.setdefault("strategy", "two_track"); opts.setdefault("interjection", "hybrid"); opts.setdefault("tts", "supertonic:F1")
     manual = q.get("turn", "manual") == "manual"
     opts["turn_mode"] = "manual" if manual else "auto"
     if not manual: opts.setdefault("confirm_ms", "1500")
@@ -405,6 +516,7 @@ def opts_from_query(q) -> dict:
 async def api_prewarm(request: Request):
     """Load the models (Whisper, voice, LLM client) for this configuration BEFORE the user presses Start, so Start itself has nothing to wait for."""
     q = request.query_params; case = q.get("case", "B")
+    if os.environ.get("QA_NO_PREWARM"): return {"ok": False, "why": "prewarm off"}        # to open the page without loading the local voice models
     if case == "C" or case not in CASES: return {"ok": False}
     opts = opts_from_query(q)
     if validate(case, opts): return {"ok": False}
@@ -444,13 +556,17 @@ async def ws_voice(ws: WebSocket):
         make_engine, make_runtime, info = await asyncio.to_thread(get_build, case, opts)
         _t1 = time.monotonic()
         eng = make_engine(); eng.keep_going = True
-        material_text = (STATE.get("passage") or "").strip() if q.get("passage") == "1" else ""
+        TALK = TALKS.talks.get(str(q.get("talk_id") or ""))       # a voice session about one registered presentation
+        material_text = TALK.passage if TALK else (STATE.get("passage") or "").strip() if q.get("passage") == "1" else ""
         from ..core.importance import reference_text, planned, add_plan
         passage = reference_text(material_text).strip()          # documents only: the speech transcript is used for comparison, not as the source of facts
         if passage:
             from ..core.passage import apply_passage
             await apply_passage(eng, passage)
-            n_plan = add_plan(eng, planned(material_text, PLAN_EXTRA.get(material_text)))      # important questions first (rules only: milliseconds)
+            live_ = TALK.lq if TALK else LIVEQ["lq"]
+            if live_ is not None and str(opts.get("llm", "")).startswith("openai:"):
+                eng.live = live_; eng.sync_bank()                                        # ranked questions; later arrivals are picked up at each next question
+            n_plan = 0 if getattr(eng, "live", None) is not None and eng.live.askable() else add_plan(eng, planned(material_text, PLAN_EXTRA.get(material_text)))      # important questions first (rules only: milliseconds)
             if n_plan: print(f"[plan] {n_plan} priority questions queued", flush=True)
             print(f"[timing] models {'cached' if _cached else 'LOADED'} {_t1-_t0:.1f}s | first question {time.monotonic()-_t1:.1f}s", flush=True)
         else:

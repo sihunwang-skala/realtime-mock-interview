@@ -39,6 +39,7 @@ JSON만: {"questions":[{"text":"한국어 1문장, 말로 읽기 쉽게 50자 �
 FU_SYS = """당신은 까다롭지만 공정한 면접관이다. [참고 지문]만 근거로 [질문]의 후속 질문 두 개를 만든다.
 JSON만: {"deeper":"답변이 맞았을 때 한 단계 더 깊이 묻는 질문","gap":"답변이 일부만 맞았을 때 빠진 부분을 확인하는 질문"}
 규칙: 각각 한국어 존댓말 의문문 한 문장(반드시 '~인가요?', '~설명해 주시겠어요?'처럼 물음표로 끝남), 60자 이내. [질문]과 같은 말을 반복하지 말고 지문의 개념어만 쓴다.
+두 질문 모두 [질문]이 묻는 바로 그 주제를 이어서 묻는다. 참고 지문의 다른 주제로 넘어가지 않는다.
 사람의 답변은 아직 모른다: '언급하지 않았습니다', '알고 싶습니다'처럼 답변을 평가하거나 평서문으로 쓰지 말고 질문만 쓴다.
 예시: {"deeper":"그 기준을 넘으면 시스템은 어떻게 동작하나요?","gap":"그 기준을 정한 근거나 예외는 무엇인가요?"}"""
 def parse_followups(d) -> dict:
@@ -151,7 +152,9 @@ async def apply_passage(eng, text: str) -> int:
     all_s = split_passage(text, 1500)                                            # EVERY sentence is available for finding a follow-up's source / contradictions / next topic (eng.reqs stays a small sample for coverage and prompts)
     eng.all_reqs = [Requirement(f"G{i+1}", s[:300], 2) for i, s in enumerate(all_s)]; eng._dfc = {}
     eng.reqs = reqs; eng.cov = Coverage(reqs); eng.analyzer = AnswerAnalyzer(eng.fast, reqs)
-    eng.policy = make_policy(eng.interjection_name, eng.fast, eng.all_reqs); eng.rfp_title = "사용자 지문"; eng.gen_sys = PASSAGE_GEN_SYS
+    eng.policy = make_policy(eng.interjection_name, eng.fast, eng.all_reqs)
+    if getattr(eng.policy, "guard", None) is not None: eng.policy.guard.load(text)
+    eng.rfp_title = "사용자 지문"; eng.gen_sys = PASSAGE_GEN_SYS
     eng.setup_prefetch(chunks(text)); eng._bank = BANK.get(bank_key(text, getattr(eng.fast, "name", ""))); eng._bank_i = 0
     if eng._bank is not None: eng._bank["asked"] = eng.asked_texts                # the bank checks new questions against everything asked so far (same list object)
     eng.sync_bank()

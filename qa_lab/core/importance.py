@@ -16,11 +16,14 @@ from dataclasses import dataclass, field
 from ..contracts import Action, Question
 from .interjection import _kw
 from .quantities import numbers, parse, is_calendar_year
+from .number_conflict import mentions, same_item, violates
+from .score_table import score_table
 
 TIER_BASE = {1: 0.975, 2: 0.965, 3: 0.955, 4: 0.945, 5: 0.935, 6: 0.925}   # all below the user's own (0.99) and wrong-last-time (0.985) questions
 WEIGHT_STEP = 0.00008        # 100 points add 0.008 < the 0.01 tier gap: a weight never lifts a question into a higher tier
 MAX_PLAN = 10                # core tiers sort first, so core questions always get their places
 MAX_PER_CATEGORY = 2
+CRITERIA_SLOTS = 4           # the highest-scored RFP criteria always get a place, however many other findings there are
 BANK_BASE_WITH_PLAN = 0.6    # ordinary bank questions come after the planned ones (the opening question stays 1.0)
 
 DOC_TYPES = ("RFP", "제안서", "발표자료", "발표 전사")
@@ -93,12 +96,30 @@ def reference_text(text: str) -> str:
     ref = [m for m in mats if m.type != "발표 전사"] or mats
     return "\n\n".join(m.text for m in ref)
 
-def sentences(text: str) -> list[str]:
+_HEADER_CATEGORY = (("목표·성과", re.compile(r"지표|목표|성과|KPI")), ("범위·일정", re.compile(r"기간|일정|단계")), ("예산", re.compile(r"예산|비용|금액|단가")))
+
+def table_rows(text: str) -> dict[str, str]:
+    """{row: category} for table rows, taken from the table's header row ("지표 | 현재 | 목표" -> the rows under it are goals)."""
+    out, cat = {}, None
+    for s in sentences(text, keep_headers=True):
+        if "|" not in s: cat = None; continue
+        if _is_header_row(s): cat = next((c for c, rx in _HEADER_CATEGORY if rx.search(s)), None)
+        elif cat: out[s] = cat
+    return out
+
+def _is_header_row(s: str) -> bool:
+    cells = [c.strip() for c in s.split("|")]
+    return len(cells) >= 2 and not re.search(r"\d", s) and all(len(c) <= 12 for c in cells)
+
+def sentences(text: str, keep_headers: bool = False) -> list[str]:
     """Lines AND sentences: slide bullets and table rows have no sentence ending and must not be lost."""
     out = []
     for line in (text or "").split("\n"):
-        line = line.strip(" \t-•·*▶○●■□")
-        if re.fullmatch(r"\[슬라이드 \d+\]|\[시트 [^\]]*\]", line): continue
+        line = re.sub(r"\s{3,}", " | ", line.strip(" \t-•·*▶○●■□‣※")).strip()
+        line = re.sub(r"[ \t]{2,}", " ", line)
+        if re.fullmatch(r"\d+\.\s*[^.?!]{1,24}(\([^)]*\))?", line) or "가상 문서" in line: continue     # headings and cover notes are not claims
+        if re.fullmatch(r"\[슬라이드 \d+\]|\[시트 [^\]]*\]", line) or re.fullmatch(r"0\d\s[^.?!|]{1,24}", line): continue     # "06 컨소시엄 구성" = slide section title
+        if not keep_headers and _is_header_row(line): continue
         out += [p.strip() for p in re.split(r"(?<=[.?!。])\s+", line) if 4 <= len(p.strip()) <= 300]
     return out
 
@@ -108,12 +129,15 @@ def criteria(mats: list[Material]) -> list[tuple[str, int]]:
     out: dict[str, int] = {}
     for m in mats:
         if m.type == "발표 전사" or not re.search(r"배점|평가 ?(항목|기준|지표)", m.text): continue
+        table = score_table(m.text)
+        if table:
+            out.update({name: pts for name, pts, _ in table}); continue
         for line in m.text.split("\n"):
             line = line.strip(" \t-•·*|")
             hit = re.fullmatch(r"(.{2,40}?)\s*[\|:：(]?\s*(\d{1,3})\s*점\s*\)?(?:\s*\|.*)?", line) or re.fullmatch(r"(.{2,40}?)\s*\|\s*(\d{1,3})", line)
             if not hit: continue
             name = re.sub(r"[\|:：()]+$", "", hit.group(1)).strip(" |"); pts = int(hit.group(2))
-            if 0 < pts <= 100 and not re.search(r"합계|총점|소계|배점|만점", name) and re.search(r"[가-힣A-Za-z]{2}", name): out[name.split("|")[-1].strip()] = pts
+            if 0 < pts <= 100 and not re.search(r"합계|총점|소계|배점|만점|평가 ?기준|계약|가격", name) and re.search(r"[가-힣A-Za-z]{2}", name): out[name.split("|")[-1].strip()] = pts
     return list(out.items())
 
 def _weight(sent: str, crit: list[tuple[str, int]]) -> int:
@@ -133,11 +157,14 @@ def core_facts(mats: list[Material], extra: dict[str, str] | None = None) -> lis
     """The most informative sentences per core category from the reference documents. `extra` = {sentence: category} pointed at by the model."""
     crit = criteria(mats); extra = extra or {}; facts = []
     docs = {m.type: [_kw(s) for s in sentences(m.text)] for m in mats if m.type != "발표 전사"}
+    kinds = {m.type for m in mats}
+    claim = "제안서" if "제안서" in kinds else "발표자료" if "발표자료" in kinds else "RFP"     # what the bidder said; the RFP only scores it
     for m in mats:
-        if m.type == "발표 전사": continue
+        if m.type != claim: continue
+        rows = table_rows(m.text)
         for s in sentences(m.text):
             if re.search(r"\d\s*점\s*\)?$|배점", s): continue                                    # a score-table row is a criterion, not a fact
-            cat = extra.get(s) or _category(s)
+            cat = extra.get(s) or rows.get(s) or _category(s)
             if not cat or (cat not in ("차별점", "필수 요건") and not _quantities(s) and not CATEGORIES[cat].search(s)): continue
             k = _kw(s); rep = sum(any(k and len(k & o) >= max(2, len(k) // 2) for o in lst) for lst in docs.values())
             facts.append(Fact(s, m.type, cat, _weight(s, crit), max(rep, 1)))
@@ -164,16 +191,13 @@ def _related(sent: str, pool: list[str], need: int = 2) -> list[str]:
     return [t for _, t in sorted(scored, key=lambda x: -x[0])]
 
 def _conflict(ref: str, others: list[str]) -> tuple[str, str, str] | None:
-    """(reference value, other value, other sentence) when a related sentence gives a DIFFERENT value of the same unit and none gives the same one.
-    Conservative: 2+ shared key terms are required, and a unit that appears twice in the reference sentence is skipped (ambiguous)."""
-    kr = _kw(ref); rq = _quantities(ref)
-    for q in rq:
-        unit, val = parse(q)
-        if sum(parse(x)[0] == unit for x in rq) > 1: continue
-        near = [t for t in others if len(kr & _kw(t)) >= 2]
-        vals = [(x, t) for t in near for x in _quantities(t) if parse(x)[0] == unit]
-        if vals and all(parse(x)[1] != val for x, _ in vals):
-            return q, vals[0][0], vals[0][1]
+    """(reference value, other value, other sentence) when another sentence gives a different value for the SAME item (the words right before
+    each number must name it: core/number_conflict.py) and no sentence about that item agrees. "이상/이내" in the reference are respected."""
+    said = [(m, t) for t in others for m in mentions(t)]
+    for r in mentions(ref):
+        about = [(m, t) for m, t in said if m["unit"] == r["unit"] and same_item(m["label"], r["label"], r["unit"] in ("%", "%p", "퍼센트"))]
+        if about and all(violates(m, r) for m, _ in about):
+            return r["raw"], about[0][0]["raw"], about[0][1]
     return None
 
 # ---------- wording ----------
@@ -206,13 +230,18 @@ def _name(f: Fact, q: str) -> str:
     t = topic_of(f.sent, q) if q else ""
     return t if len(t) >= 2 else (f.category or "해당 항목")
 
+def _row_text(s: str) -> str:
+    return _clause(" / ".join(c.strip() for c in s.split("|") if c.strip()), 60)
+
 def _basis_question(f: Fact) -> str:
+    if "|" in f.sent: return f"'{_row_text(f.sent)}' 항목은 어떤 근거로 정하셨나요?"          # a table row has no sentence to take a short name from
     qs = _quantities(f.sent)
     if qs and f.category == "수행체계": return f"{_name(f, qs[0])} {qs[0]} 등 인력 구성의 근거는 무엇인가요?"
     if qs: return f"{_name(f, qs[0])} {qs[0]}의 산출 근거는 무엇인가요?"
     return f"'{_clause(f.sent)}'라는 내용의 근거는 무엇인가요?"
 
 def _deeper_question(f: Fact) -> str:
+    if "|" in f.sent: return f"'{_row_text(f.sent)}' 항목은 어떻게 확인하실 건가요?"
     qs = _quantities(f.sent); q = qs[0] if qs else ""
     subj = f"{_name(f, q)} {q}" if q else f"'{_clause(f.sent)}'"
     last = q or _clause(f.sent)
@@ -224,9 +253,11 @@ def _deeper_question(f: Fact) -> str:
             "필수 요건": f"{subj} 요건은 어떻게 지키실 건가요?"}.get(f.category or "", f"{subj} 부분은 어떻게 확인하실 건가요?")
 
 def _missing_question(f: Fact) -> str:
+    """Worded as a request, not an accusation: rules cannot be sure it was not said in other words."""
+    if "|" in f.sent: return f"'{_row_text(f.sent)}' 항목은 발표에서 확인하지 못했는데, 설명해 주시겠어요?"
     qs = _quantities(f.sent)
     subj = f"{_name(f, qs[0])} {qs[0]} 부분은" if qs else f"'{_clause(f.sent)}'라는 내용은"
-    return f"{subj} 발표에서 말씀하지 않으셨는데, 설명해 주시겠어요?"
+    return f"{subj} 발표에서 확인하지 못했는데, 설명해 주시겠어요?"
 
 # ---------- plan ----------
 def build_plan(text: str, extra: dict[str, str] | None = None, limit: int = MAX_PLAN) -> list[Finding]:
@@ -241,44 +272,47 @@ def build_plan(text: str, extra: dict[str, str] | None = None, limit: int = MAX_
         found.append(Finding(tier, question, reason, f.sent[:300], f.category or "", f.weight, topic=topic or f.sent, deeper=_deeper_question(f) if tier == 2 else ""))
 
     cores = core_facts(mats, extra)
+    asked_values: set[tuple] = set()
+    def clash(src: str, a_: str, other: str, b_: str, f: Fact, said: str = ""):
+        key = ("RFP", parse(b_ if src == "RFP" else a_)) if "RFP" in (src, other) else (src, other, parse(a_), parse(b_))
+        if key in asked_values: return                       # one question per differing value, however many documents or sentences repeat it
+        asked_values.add(key)
+        """A value that differs. Against the RFP the question is how the requirement is met; between the bidder's own documents it is which one is right."""
+        nm = _name(f, a_ if src == f.source else b_)
+        if "RFP" in (src, other):
+            rv, ov, who = (a_, b_, other) if src == "RFP" else (b_, a_, src)
+            theirs = said if src == "RFP" else f.sent                    # the bidder's own words, quoted: no made-up item name
+            q = f"{who}의 '{_clause(theirs, 45)}' 부분은 RFP의 {rv} 기준과 다릅니다. 기준을 어떻게 충족하시나요?"
+        else:
+            q = f"{nm}{josa(nm, '이/가')} {src}에는 {a_}, {other}에는 {b_}{josa(b_, '으로/로')} 확인됩니다. 어느 쪽이 맞습니까?"
+        add(1, q, f"틀린 점 확인 · {src}와 {other}의 값이 다름", f)
+    for src in ("RFP", "제안서", "발표자료"):                                            # every same-item difference, in a fixed direction (the RFP first)
+        for other, pool in [("제안서", by_type["제안서"]), ("발표자료", by_type["발표자료"]), ("발표 전사", talk)]:
+            order = ("RFP", "제안서", "발표자료", "발표 전사")
+            if order.index(other) <= order.index(src) or not pool: continue
+            for s_ in by_type[src]:
+                c = _conflict(s_, pool) if mentions(s_) else None
+                if c:
+                    f = Fact(s_, src, _category(s_), _weight(s_, crit)); clash(src, c[0], other, c[1], f, c[2])
     for f in cores:
         label = f"핵심 항목({f.category})"
-        c = _conflict(f.sent, talk) if talk else None
-        if c:
-            a, b, _ = c
-            add(1, f"{f.source}에는 {_name(f, a)}{josa(_name(f, a), '이/가')} {a}인데, 발표에서는 {b}{josa(b, '으로/로')} 들었습니다. 어느 쪽이 맞습니까?", f"{label} · 자료와 발표의 값이 다름", f); continue
-        d = next((x for other, pool in by_type.items() if other != f.source for x in [_conflict(f.sent, pool)] if x), None)
-        if d:
-            a, b, os_ = d; other = next(t for t, pool in by_type.items() if os_ in pool)
-            add(1, f"{_name(f, a)}{josa(_name(f, a), '이/가')} {f.source}에는 {a}, {other}에는 {b}{josa(b, '으로/로')} 되어 있습니다. 어느 쪽이 맞습니까?", f"{label} · 자료끼리 값이 다름", f); continue
         if not talk:
             add(2, _basis_question(f), f"{label} · 발표 전사 없음", f); continue
         rel = _related(f.sent, talk)
         if not rel: add(2, _missing_question(f), f"{label} · 발표에서 누락", f)
         elif not any(_BASIS.search(t) for t in rel): add(2, _basis_question(f), f"{label} · 발표에서 근거가 부족함", f)
         else: add(3, _deeper_question(f), f"{label} · 설명함, 한 단계 깊게", f)
-
-    core_sents = {f.sent for f in cores}
-    if talk:                                                                      # other numbers that differ from the talk
-        for t_, pool in by_type.items():
-            for s in pool:
-                if s in core_sents or not _quantities(s): continue
-                c = _conflict(s, talk)
-                if c:
-                    a, b, _ = c; f = Fact(s, t_, None, _weight(s, crit)); nm = _name(f, a)
-                    add(4, f"{t_}에는 {nm}{josa(nm, '이/가')} {a}인데, 발표에서는 {b}{josa(b, '으로/로')} 들었습니다. 어느 쪽이 맞습니까?", "일반 항목 · 자료와 발표의 값이 다름", f)
-        for name, pts in crit:                                                    # evaluation criteria the talk skipped or only asserted
-            nk = _kw(name); rel = [t for t in talk if nk and len(nk & _kw(t)) / len(nk) >= 0.5]
-            f = Fact(f"평가 항목: {name} {pts}점", "RFP", None, pts)
-            if not rel: add(5, f"평가 항목인 '{name}'에 대한 설명이 없었는데, 어떻게 준비하셨나요?", "평가 항목 · 발표에서 누락", f, name)
-            elif not any(_BASIS.search(t) for t in rel): add(6, f"'{name}' 부분의 근거를 구체적으로 말씀해 주시겠어요?", "평가 항목 · 근거가 부족함", f, name)
+    for name, pts in crit:                                                        # the RFP's score table: ask, never claim something was missing (names alone cannot prove that)
+        f = Fact(f"평가 항목: {name} {pts}점", "RFP", None, pts)
+        add(5, f"평가 항목 '{name}'에서 이 제안이 가장 자신 있게 내세울 근거는 무엇인가요?", "평가 항목", f, name)
 
     found.sort(key=lambda x: (x.tier, -x.weight))
-    out, seen = [], []
-    for x in found:
-        if x.question in seen: continue
-        seen.append(x.question); out.append(x)
-        if len(out) >= limit: break
+    uniq: dict[str, Finding] = {}
+    for x in found: uniq.setdefault(x.question, x)
+    ranked = list(uniq.values())
+    reserved = sorted((x for x in ranked if x.tier == 5), key=lambda x: -x.weight)[:min(CRITERIA_SLOTS, limit // 2)]
+    others = [x for x in ranked if x.tier != 5][:limit - len(reserved)]
+    out = sorted(others + reserved, key=lambda x: (x.tier, -x.weight))
     for i, x in enumerate(out):
         x.priority = round(TIER_BASE[x.tier] + min(x.weight, 100) * WEIGHT_STEP - i * 0.000001, 6)
     return out

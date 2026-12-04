@@ -1,0 +1,7 @@
+# send only the code and the deploy files to the builder: keys, documents and results never leave this machine
+*
+!qa_lab
+!deploy
+**/__pycache__
+**/.env
+**/.DS_Store

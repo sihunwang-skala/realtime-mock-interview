@@ -10,7 +10,7 @@ from .runtime import VoiceRuntime
 
 _STT = {}
 def build(opts: dict):
-    llm = make_llm(opts.get("llm", "ollama:llama3.2:3b")); deep = make_llm(opts["deep"]) if opts.get("deep") else None
+    llm = make_llm(opts.get("llm", "ollama:llama3.2:3b")); llm.helper = opts.get("helper") or "same"; deep = make_llm(opts["deep"]) if opts.get("deep") else None
     model = opts.get("stt", "small")
     if model not in _STT: _STT[model] = OpenAISTT(model) if model.startswith("gpt-") else FasterWhisperSTT(model); _STT[model].warm()
     stt = _STT[model]

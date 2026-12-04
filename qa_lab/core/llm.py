@@ -59,18 +59,24 @@ class OpenAILLM:
     lowest reasoning effort the model accepts (probed once per model)."""
     local = False
     _probed: dict = {}
-    def __init__(self, model="gpt-4o-mini"):
+    def __init__(self, model="gpt-4o-mini", effort: str | None = None):
         from openai import AsyncOpenAI
-        self.model = model; self.name = f"openai:{model}"; self.c = AsyncOpenAI()
+        self.model = model; self.name = f"openai:{model}"; self.c = AsyncOpenAI(); self.effort = effort      # fixed reasoning effort (e.g. "none" for the fast requirement check)
     async def _create(self, messages, max_tokens, stream=False, json_mode=False):
         kw = {"model": self.model, "messages": messages, "stream": stream}
         if json_mode: kw["response_format"] = {"type": "json_object"}
-        variants = self._probed.get(self.model) or [dict(max_completion_tokens=max(max_tokens * 4, 160), reasoning_effort="minimal"), dict(max_completion_tokens=max(max_tokens * 4, 160), reasoning_effort="low"),
-                                                    dict(max_completion_tokens=max(max_tokens * 4, 160)), dict(max_tokens=max_tokens)]
+        n = max(max_tokens * 4, 160)                                      # per call: only the accepted STYLE is remembered, never a token limit
+        styles = [("max_completion_tokens", "minimal"), ("max_completion_tokens", "low"), ("max_completion_tokens", None), ("max_tokens", None)]
+        if getattr(self, "effort", None):
+            try: return await self.c.chat.completions.create(**kw, max_completion_tokens=n, reasoning_effort=self.effort)
+            except Exception as ex:
+                if "reasoning" not in str(ex).lower(): raise
+                self.effort = None                                           # this model does not take that setting: use the lowest it accepts
         last = None
-        for v in variants:
+        for key, effort in ([self._probed[self.model]] if self.model in self._probed else styles):
+            v = {key: n if key == "max_completion_tokens" else max_tokens, **({"reasoning_effort": effort} if effort else {})}
             try:
-                r = await self.c.chat.completions.create(**kw, **v); self._probed[self.model] = [v]; return r
+                r = await self.c.chat.completions.create(**kw, **v); self._probed[self.model] = (key, effort); return r
             except Exception as ex:
                 last = ex
                 if "unsupported" in str(ex).lower() or "invalid" in str(ex).lower() or "max_tokens" in str(ex) or "reasoning" in str(ex).lower() or "does not support" in str(ex).lower(): continue
@@ -78,6 +84,7 @@ class OpenAILLM:
         raise last
     async def json(self, system, user, max_tokens=300):
         r = await self._create([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens, json_mode=True)
+        from .usage import record; record(self.model, getattr(r, "usage", None), "앱 호출")
         return parse_json(r.choices[0].message.content or "")
     async def stream(self, system, user, max_tokens=120):
         s = await self._create([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens, stream=True)
@@ -96,6 +103,16 @@ class ScriptedLLM:
     async def stream(self, system, user, max_tokens=120):
         self.calls.append(("stream", user))
         for w in self.text.split(" "): yield w + " "
+
+def helper_llm(main, env: str):
+    """The fast side model (requirement check while speaking, gap follow-up). What the user chose, "same" = the selected LLM itself.
+    None = no cloud side calls: a local model would heat the laptop while the person speaks."""
+    choice = os.environ.get(env) or getattr(main, "helper", None) or "same"
+    if choice == "same":
+        name = str(getattr(main, "name", ""))
+        if getattr(main, "local", True) or not name.startswith("openai:"): return None
+        choice = name
+    return OpenAILLM(choice.removeprefix("openai:"), effort="none")
 
 def make_llm(spec: str):
     kind, _, model = spec.partition(":")

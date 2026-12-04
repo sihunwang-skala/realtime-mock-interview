@@ -1,0 +1,8 @@
+# qa-service only: no voice, local model or benchmark packages. Versions are the ones the tests ran with (2026-12-01).
+fastapi==0.165.0
+uvicorn==0.54.0
+h11
+openai==3.59.0
+httpx==0.28.1
+pydantic==2.14.4
+websockets==17.4

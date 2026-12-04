@@ -3,7 +3,7 @@ Segments are shown to the LLM with indices; it returns index ranges; we validate
 from __future__ import annotations
 import asyncio, json, pathlib, subprocess, sys
 from ..core.llm import make_llm
-ROOT = pathlib.Path(__file__).resolve().parents[2]; SRC = pathlib.Path("/Users/gplace/Documents/Sysaud")
+ROOT = pathlib.Path(__file__).resolve().parents[2]; SRC = pathlib.Path.home() / "Documents/Sysaud"
 SYS = """다음은 멘토링/Q&A 녹음의 전사 구간이다. 각 줄은 [번호] 텍스트. 화자 구분은 없다.
 '질문하는 말'과 곧바로 이어지는 '그 질문에 대한 답변'이 한 쌍이다. 쌍을 모두 찾아 JSON으로만 답한다:
 {"pairs":[{"q":[시작번호,끝번호],"a":[시작번호,끝번호],"topic":"한 줄"}]}

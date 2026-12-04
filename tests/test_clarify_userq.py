@@ -68,3 +68,10 @@ def test_quick_convert_needs_no_llm():
     assert quick_convert("응답시간은 어떻게 보장해?") == "응답시간은 어떻게 보장해?"
     assert quick_convert("장애 복구") == "장애 복구에 대해 제안서의 근거를 말씀해 주시겠어요?"
     assert quick_convert("   ") == ""
+
+def test_an_answer_that_merely_starts_with_such_words_is_an_answer():
+    from qa_lab.core import clarify
+    for t in ("간단히 말씀드리면 보조강사가 개별 지도를 돕습니다", "한 번만 더 설명드리면 두 대를 이중화합니다", "쉽게 말해서 서버를 두 대 둡니다", "다시 한번 정리하면 8개월 일정입니다", "한 번만 더 확인해 보고 말씀드리겠습니다"):
+        assert clarify.classify(t) is None, t
+    for t in ("다시 말씀해 주세요", "못 들었어요", "더 쉽게 말씀해 주세요", "간단하게 설명해 주시겠어요?", "이해가 안 돼요", "무슨 말씀이세요?", "천천히 말씀해 주세요"):
+        assert clarify.classify(t) is not None, t

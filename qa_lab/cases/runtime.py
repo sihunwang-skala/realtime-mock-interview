@@ -12,8 +12,10 @@ CLOSING_TEXT = "네~ 여기까지 들었습니다. 오늘 발표 수고하셨습
 TIME_UP_SILENCE_S = 10.0        # after the time limit: if nobody speaks for this long, close without waiting for an answer
 from ..core.engine import QAEngine
 from ..providers.tts import chunk_sentences, cached_audio, prewarm_audio
+from ..core.live_questions import question_meta
 
 SR = 16000
+FORCE_CHUNK_S = 7.0     # button mode: speech without a pause is cut here, so at 'answer done' at most about this much is left to transcribe (Whisper small: 0.32 s for 5 s, 0.48 s for 11 s)
 class Hold:
     """Speculative response whose audio is buffered until the turn end is confirmed."""
     def __init__(self): self.held = []; self.released = False; self.marks = {}; self.deferred = []
@@ -63,6 +65,7 @@ class VoiceRuntime:
             self._cancel_spec()                                                  # speech resumed before the turn was confirmed
         if self.turn_mode == "manual":                                           # silence never ends a turn; pauses only trigger background transcription
             if self.in_speech and r == "end": self._commit_chunk()
+            elif self.in_speech and sum(len(b) for b in self.buf) - self.cut >= FORCE_CHUNK_S * SR: self._force_chunk()
         elif self.vad_late is not None:                                          # speculative mode: early end -> prepare, late end -> confirm
             if self.in_speech and r == "end": self._start_spec()
             if self.in_speech and rl == "end": self._confirm()
@@ -88,6 +91,15 @@ class VoiceRuntime:
         """Manual mode, natural pause: transcribe the audio since the last cut in the background so the final press only needs the tail."""
         total = np.concatenate(self.buf); seg = total[self.cut:]; self.cut = len(total)
         if len(seg) >= int(0.3 * SR): self.chunk_tasks.append(asyncio.create_task(asyncio.to_thread(self.stt.transcribe, seg)))
+
+    def _force_chunk(self):
+        """No pause for too long: cut at the quietest 100 ms of the last 1.5 s (so a word is unlikely to be split) and transcribe up to there."""
+        total = np.concatenate(self.buf); seg = total[self.cut:]
+        win, step = int(0.1 * SR), int(0.02 * SR); start = max(int(1.0 * SR), len(seg) - int(1.5 * SR))
+        cuts = range(start, max(start + 1, len(seg) - win), step)
+        at = min(cuts, key=lambda i: float(np.mean(seg[i:i + win] ** 2))) + win // 2
+        piece = seg[:at]; self.cut += len(piece)
+        if len(piece) >= int(0.3 * SR): self.chunk_tasks.append(asyncio.create_task(asyncio.to_thread(self.stt.transcribe, piece)))
 
     async def begin_answer(self):
         """Push-to-talk: the user pressed 'start answer' and speaks right away. Returns (ok, reason)."""
@@ -291,7 +303,7 @@ class VoiceRuntime:
         self.responses.append({"stt_text": text, "fu_note": _why, "is_fu": _isfu, "fu_type": ((_cf or {}).get("type") or "새로 만든 질문") if _isfu else None, "fu_depth": ((_cf or {}).get("depth") or self.e.followups) if _isfu else None, "assessment": a.__dict__, "action": act.value if act else None, "question": q.strip(), "model_answer": (pa or {}).get("text") or "", "answered_q": qprev, "ref_text": prevref, "verdict_pending": True, "at_end": dict(getattr(self, "_snap", {}) or {}), "marks": mk if hold is not None else dict(self._cur()), "interjected_during": self.interjected, "speculative": hold is not None, "quick_verdict": v and v["verdict"], "verdict": v and v["verdict"], "why": v and v["why"], "ref": v and v["ref"], "model_answer": (pa or {}).get("text"), "model_answer_src": (pa or {}).get("src")})
         _cl = getattr(self.e, "last_clarify", None); self.e.last_clarify = None                 # "repeat" | "easier" | None: the person asked to hear it again / more simply (not an answer, never graded)
         _cq = getattr(self.e, "cur", None)                                                      # where the question just asked came from: user | bank | answer(follow-up) ... and its priority
-        _meta = {"clarify": _cl} if _cl else {"q_source": "followup" if _isfu else getattr(_cq, "source", None), "q_priority": round(getattr(_cq, "priority", 0.0), 3), "q_user_text": getattr(_cq, "user_text", None), "q_reason": getattr(_cq, "reason", None)}
+        _meta = {"clarify": _cl} if _cl else {"gap": getattr(_cq, "gap", "") or None, "gap_quote": getattr(_cq, "gap_quote", "") or None, "q_source": "followup" if _isfu else getattr(_cq, "source", None), "q_priority": round(getattr(_cq, "priority", 0.0), 3), "q_user_text": getattr(_cq, "user_text", None), "q_reason": getattr(_cq, "reason", None), "q_meta": None if _isfu else question_meta(_cq)}
         self.responses[-1].update(_meta)
         ev(EventType.QUESTION_STARTED, text=q, followup=_isfu and not _cl, fu_type=((_cf or {}).get("type") or "새로 만든 질문") if _isfu else None, fu_depth=((_cf or {}).get("depth") or self.e.followups) if _isfu else None, fu_max=MAX_FU, prev_q=qprev, prev_answer=(pa or {}).get("text"), prev_src=(pa or {}).get("src"), **_meta)
         self.e.start_answer(self.e.cur)                                          # write the model answer for the question just asked, while the person answers
